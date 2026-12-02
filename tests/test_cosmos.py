@@ -33,6 +33,19 @@ def test_depth_control_near_is_bright_and_consistent():
     assert b[0, 0, 0] == 0
 
 
+def test_depth_detail_brings_out_small_relief_without_halos():
+    d = np.full((80, 120), 3200, np.uint16)  # floor 3.2 m from the camera
+    d[0:6, 0:6] = 2000  # something high (e.g. a bin corner): the 8 bits span 2.0 .. 3.2 m, as in a real pile
+    d[20:60, 20:100] = 2500  # a plate on the floor: a big step
+    d[20:60, 55:65] = 2490  # a 10 mm rib on the plate
+    plain = cosmos.depth_to_control([d])[0][..., 0].astype(int)
+    boosted = cosmos.depth_to_control([d], detail=6.0)[0][..., 0].astype(int)
+    edge = lambda g: g[40, 56] - g[40, 53]  # noqa: E731  (step across the rib's edge, where its outline shows)
+    assert edge(plain) <= 3 and edge(boosted) >= 3 * max(edge(plain), 1)  # barely visible -> clear
+    # no halo next to the big step: the floor beside the plate keeps its value
+    assert abs(boosted[40, 12] - plain[40, 12]) <= 2 and abs(boosted[10, 60] - plain[10, 60]) <= 2
+
+
 def _dataset(tmp_path):
     """A one-clip dataset with 3 frames, rendered edges and a look prompt."""
     ds = tmp_path / "ds"

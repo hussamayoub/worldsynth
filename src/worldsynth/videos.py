@@ -10,8 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-RENDER_VIEWS = ("rgb", "rgb + labels", "depth", "segmentation", "instance")
-COSMOS_VIEWS = ("rgb", "rgb + labels")
+RENDER_VIEWS = ("rgb", "rgb + labels", "rgb + top parts", "depth", "segmentation", "instance")
+COSMOS_VIEWS = ("rgb", "rgb + labels", "rgb + top parts")
 
 
 @dataclass
@@ -107,10 +107,10 @@ def read_frame(src: VideoSource, index: int, view: str) -> np.ndarray | None:
         ids = cv2.imread(str(src.clip_dir / view / name), cv2.IMREAD_UNCHANGED)
         return None if ids is None else palette(ids)
     img = cv2.imread(str(files[index]))
-    if img is not None and view == "rgb + labels":
+    if img is not None and view in ("rgb + labels", "rgb + top parts"):
         label_file = src.clip_dir / "labels" / f"{files[index].stem}.json"
         if label_file.exists():
-            from .viz import draw
+            from .viz import draw, draw_stacking
 
-            img = draw(img, json.loads(label_file.read_text()))
+            img = (draw if view == "rgb + labels" else draw_stacking)(img, json.loads(label_file.read_text()))
     return img

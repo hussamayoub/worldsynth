@@ -96,17 +96,22 @@ def check_aspect(dataset_size: tuple[int, int], output_size: tuple[int, int]):
 # control videos
 
 
-def depth_to_control(depths_mm: list[np.ndarray]) -> list[np.ndarray]:
+def depth_to_control(depths_mm: list[np.ndarray], detail: float = 0.0) -> list[np.ndarray]:
     """Depth maps [mm] of one clip to 8-bit RGB frames, near = bright (like monocular depth estimators output).
 
     Normalized with one inverse-depth range for the whole clip so brightness does not flicker between frames.
+    Over the whole floor-to-pile range 8 bits leave a few mm per grey level, so a part's ribs, pads and chamfers end
+    up as barely visible steps. ``detail`` > 0 adds the fine relief back, amplified ``detail`` times: the difference
+    to an edge-preserving (bilateral) smoothing, so big steps between parts stay as they are and get no halo.
     """
     inv = [np.where(d > 0, 1000.0 / np.maximum(d, 1), 0.0) for d in depths_mm]
     valid = np.concatenate([x[x > 0] for x in inv]) if inv else np.array([1.0])
     lo, hi = np.percentile(valid, [0.5, 99.9]) if valid.size else (0.0, 1.0)
     out = []
     for x in inv:
-        g = np.clip((x - lo) / max(hi - lo, 1e-9), 0, 1)
+        g = np.clip((x - lo) / max(hi - lo, 1e-9), 0, 1).astype(np.float32)
+        if detail > 0:
+            g = np.clip(g + detail * (g - cv2.bilateralFilter(g, 9, 0.03, 4)), 0, 1)
         g = (g * 255).astype(np.uint8)
         out.append(np.repeat(g[..., None], 3, axis=2))
     return out
@@ -229,6 +234,7 @@ def prepare(
     job_prefix: str | None = None,
     rendered_edges: bool = True,
     model: str = "Cosmos3-Nano",
+    depth_detail: float = 0.0,
 ) -> dict:
     """Write a self-contained Cosmos batch folder for the clips of a dataset.
 
@@ -253,6 +259,7 @@ def prepare(
             Defaults to the name of ``out_dir``.
         rendered_edges: Use the clip's rendered geometry edges (``edges`` annotation) for the edge control when
             they exist. False always lets Cosmos compute edges from the rgb render, reflections included.
+        depth_detail: Fine-relief boost of the depth control (see :func:`depth_to_control`); 0 = plain depth.
         model: One of :data:`MODELS`. Single-control models keep only :func:`main_control` of ``controls``.
     """
     if model not in MODELS:
@@ -324,13 +331,17 @@ def prepare(
                 logger.warning("%s has no %s images; the %s control is left out", clip_dir.name, folder, ctrl)
                 clip_controls.pop(ctrl)
                 continue
-            video = depth_to_control(images) if ctrl == "depth" else segmentation_to_control(images, seed)
+            if ctrl == "depth":
+                video = depth_to_control(images, depth_detail)
+            else:
+                video = segmentation_to_control(images, seed)
             write_video(inputs / f"{ctrl}.mp4", pad(video), fps, video_size)
         edge_paths = [clip_dir / "edges" / f.name for f in frames]
         clip_edges = rendered_edges and "edge" in clip_controls and all(p.exists() for p in edge_paths)
         if clip_edges:
             edge_images = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in edge_paths]
-            write_video(inputs / "edge.mp4", pad([np.repeat(e[..., None], 3, axis=2) for e in edge_images]), fps, video_size)
+            edge_frames = [np.repeat(e[..., None], 3, axis=2) for e in edge_images]
+            write_video(inputs / "edge.mp4", pad(edge_frames), fps, video_size)
 
         if model in SINGLE_CONTROL_MODELS and clip_controls:
             # chosen per clip among the controls it has (recorded demos may lack depth or segmentation)
@@ -376,7 +387,9 @@ def prepare(
                 {"name": name, "clip": clip_dir.name, "prompt": prompt_name, "num_frames": len(frames)}
                 | ({"padded_to": n_video} if n_video != len(frames) else {})
             )
-        edge_note = (" (edges from the render)" if clip_edges else " (edges from Cosmos)") if "edge" in clip_controls else ""
+        edge_note = ""
+        if "edge" in clip_controls:
+            edge_note = " (edges from the render)" if clip_edges else " (edges from Cosmos)"
         logger.info(
             "%s: %d frames, prompts %s, controls %s%s", clip_dir.name, len(frames), list(chosen), list(clip_controls),
             edge_note,

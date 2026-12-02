@@ -40,6 +40,12 @@ def main():
     parser.add_argument("--depth", type=float, default=0.5, help="Depth control weight (0 disables).")
     parser.add_argument("--seg", type=float, default=0.5, help="Segmentation control weight (0 disables).")
     parser.add_argument(
+        "--depth_detail",
+        type=float,
+        default=0.0,
+        help="Amplify the parts' fine relief (ribs, pads, chamfers) in the depth control; 0 = plain, ~6 = strong.",
+    )
+    parser.add_argument(
         "--blur", type=float, default=0.0, help="Blur control weight, computed by Cosmos from the render (0 disables)."
     )
     parser.add_argument(
@@ -115,6 +121,7 @@ def main():
         job_prefix=args.job_prefix,
         rendered_edges=args.edge_source == "render",
         model=args.model,
+        depth_detail=args.depth_detail,
     )
     print(f"{len(manifest['jobs'])} Cosmos jobs in {args.out} (run_batch.sh runs them all)")
 

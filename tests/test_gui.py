@@ -51,10 +51,17 @@ def test_pipeline_command_with_scene_camera_and_folders(tmp_path):
     sets = _sets(cmd)
     assert "camera.azimuth_sweep=[-12, 12]" in sets and "camera.elevation_sweep=[-4, 4]" in sets
     assert "randomization.clutter.count=[2, 5]" in sets
+    assert "randomization.part_material.style=forged_steel" in sets
+    assert "scene.drop.enabled=false" in sets and not any(x.startswith("scene.drop.wall_height") for x in sets)
+    piles = _sets(gui.pipeline_command(_settings(tmp_path, drop=True, drop_wall_height=0.7, max_copies=12,
+                                                 part_material="random"),
+                                       tmp_path / "run.yaml", tmp_path))  # fmt: skip
+    assert {"scene.drop.enabled=true", "scene.drop.wall_height=0.7", "scene.max_instances_per_class=12",
+            "randomization.part_material.style=random"} <= set(piles)
     # Cosmos controls: defaults, then every setting reaches its option
     # defaults: Sim-Transfer at 480 with depth as its one control (the best setup in the yoke tests)
     assert "--res 480" in joined and "--cosmos-model Cosmos3-Nano-Sim-Transfer" in joined
-    assert "--cosmos-edge 0.5 --cosmos-depth 1 --cosmos-seg 0.5 --cosmos-blur 0" in joined
+    assert "--cosmos-edge 0.5 --cosmos-depth 1 --cosmos-seg 0.5 --cosmos-blur 0 --depth-detail 6" in joined
     assert gui.single_control(s) == "depth"
     assert "--edge-source render" in joined and "--first-frame" not in cmd
     s = _settings(
@@ -62,7 +69,8 @@ def test_pipeline_command_with_scene_camera_and_folders(tmp_path):
         edge_source="cosmos", guidance=4.5, control_guidance=2.0, first_frame=True,
     )  # fmt: skip
     joined = " ".join(gui.pipeline_command(s, tmp_path / "run.yaml", tmp_path))
-    assert "--cosmos-edge 0.8 --cosmos-depth 1 --cosmos-seg 0 --cosmos-blur 0.4 --blur-strength low" in joined
+    assert "--cosmos-edge 0.8 --cosmos-depth 1 --cosmos-seg 0 --cosmos-blur 0.4 --depth-detail 6" in joined
+    assert "--blur-strength low" in joined
     assert "--edge-source cosmos --guidance 4.5 --control-guidance 2 --first-frame" in joined
     assert " --cosmos-model Cosmos3-Nano-Sim-Transfer --cosmos-edge" in joined
 
@@ -115,14 +123,19 @@ def test_validate(tmp_path):
     assert gui.validate(no_controls) and gui.validate(no_controls, ("generate",)) == []
     assert gui.validate(_settings(tmp_path, first_frame=True, frames=1))  # frame 0 would be the whole clip
     assert gui.validate(_settings(tmp_path, first_frame=True, frames=5)) == []
+    assert gui.validate(_settings(tmp_path, drop=True, cad_dir=""))  # drop mode drops CAD parts
+    assert gui.validate(_settings(tmp_path, drop=True)) == []
     sim = _settings(tmp_path, cosmos_model="Cosmos3-Nano-Sim-Transfer", resolution="256")
     assert gui.validate(sim) and gui.validate(dataclasses.replace(sim, resolution="480")) == []
-    assert "--cosmos-model Cosmos3-Nano-Sim-Transfer" in " ".join(gui.pipeline_command(sim, tmp_path / "c.yaml", tmp_path))
+    sim_cmd = " ".join(gui.pipeline_command(sim, tmp_path / "c.yaml", tmp_path))
+    assert "--cosmos-model Cosmos3-Nano-Sim-Transfer" in sim_cmd
     # the GUI names the single control Sim-Transfer will use, by the same rule as the prepare step
     assert gui.single_control(sim) == "depth"
     assert gui.single_control(_settings(tmp_path, cosmos_model="Cosmos3-Nano")) is None
     assert gui.single_control(dataclasses.replace(sim, edge_weight=0.2, depth_weight=0.8)) == "depth"
     assert "Sim-Transfer" in gui.connection_check_command(sim)[-1]
+    cmd = gui.pick_export_command(dataclasses.replace(sim, pick_images="rgb+rgb_cosmos"), tmp_path, python="py")
+    assert cmd[1].endswith("export_pick_coco.py") and cmd[-3:] == ["--image_dir", "rgb", "rgb_cosmos"]
 
 
 def test_ssh_env_passes_password_only_through_askpass(tmp_path, monkeypatch):
@@ -159,7 +172,7 @@ def test_write_prompts_uses_edits_and_checks_json(tmp_path):
     (root / "configs" / "cosmos" / "prompts" / "a.json").write_text('{"look": "a"}')
     (root / "configs" / "cosmos" / "prompts" / "b.json").write_text('{"look": "b"}')
     (root / "configs" / "cosmos" / "negative_prompt.json").write_text('{"avoid": "x"}')
-    s = _settings(tmp_path)  # all looks
+    s = _settings(tmp_path, prompt=gui.ALL_LOOKS)
     edits = {"configs/cosmos/prompts/b.json": '{"look": "B edited"}'}
     looks, negative = gui.write_prompts(s, edits, tmp_path / "out", root)
     assert [p.name for p in looks] == ["a.json", "b.json"]
@@ -223,10 +236,14 @@ def test_qt_window_round_trips_settings(tmp_path, monkeypatch):
         prompt="configs/cosmos/prompts/machine_shop.json", config_overrides={"dataset.fps": "15"},
         edge_weight=0.8, depth_weight=1.0, seg_weight=0.25, blur_weight=0.4, blur_strength="low",
         edge_source="cosmos", guidance=4.5, control_guidance=2.25, first_frame=True,
-        cosmos_model="Cosmos3-Nano-Sim-Transfer",
+        cosmos_model="Cosmos3-Nano-Sim-Transfer", pick_images="rgb_cosmos", drop=True, drop_wall_height=0.65,
+        depth_detail=3.0,
+        max_copies=9,
     )  # fmt: skip
+    assert win.look_editor.pick.currentText() == GuiSettings().prompt  # the Prompts tab shows the default look
     win.apply_settings(s)
     assert win.settings() == s  # every field reaches a widget and comes back unchanged
+    assert win.look_editor.pick.currentText() == s.prompt  # ... and follows the chosen look
     assert "<b>depth</b>" in win.control_note.text()  # depth has the highest weight in s
     assert win.step_btns[4].isEnabled() and not win.sections["Scene"].isVisibleTo(win)
     win.apply_settings(dataclasses.replace(s, source="cad"))

@@ -69,6 +69,59 @@ def test_build_coco(tmp_path):
     assert (tmp_path / "annotations" / "coco_rgb.json").exists()
     # frames without an image in a requested folder are skipped
     assert L.build_coco(tmp_path, ["rgb", "rgb_cosmos"])["images"][0]["source"] == "rgb"
+    # pick export needs the stacking labels
+    with pytest.raises(ValueError, match="no stacking labels"):
+        L.build_coco(tmp_path, pick=True)
+
+
+def test_build_pick_coco(tmp_path):
+    _write_dataset(tmp_path, ignore_second=False)
+    label_file = tmp_path / "clips" / "clip_0000" / "labels" / "000000.json"
+    label = json.loads(label_file.read_text())
+    label["objects"][0].update(is_top=True, layer=0)
+    label["objects"][1].update(is_top=False, layer=1)
+    label_file.write_text(json.dumps(label))
+    coco = L.build_coco(tmp_path, pick=True)
+    assert [c["name"] for c in coco["categories"]] == ["bracket_top", "bracket_covered"]
+    names = {c["id"]: c["name"] for c in coco["categories"]}
+    assert [names[a["category_id"]] for a in coco["annotations"]] == ["bracket_top", "bracket_covered"]
+    assert [a["layer"] for a in coco["annotations"]] == [0, 1]
+    assert (tmp_path / "annotations" / "coco_pick_rgb.json").exists()
+
+
+def test_stacking_finds_parts_lying_on_others():
+    h, w = 60, 80
+    ids = np.zeros((h, w), np.int64)
+    amodal = {i: np.zeros((h, w), bool) for i in (1, 2, 3, 4, 5)}
+    amodal[1][10:30, 10:50] = True  # part 1 lies under part 2 ...
+    amodal[2][20:40, 30:60] = True  # ... which lies under part 3
+    amodal[3][35:50, 40:55] = True
+    amodal[4][45:58, 0:20] = True  # parts 4 and 5 only touch along a column
+    amodal[5][45:58, 20:35] = True
+    for i in (1, 4, 5, 2, 3):  # paint bottom to top: visible ids
+        ids[amodal[i]] = i
+    ids[10:13, 10:50] = 0  # a bin rim (unlabelled geometry) over part 1's upper edge
+    st = L.stacking(ids, amodal, min_px=20, min_fraction=0.01, contact_px=2)
+    assert st[1]["occluded_by"].keys() == {2} and st[2]["occluded_by"].keys() == {3}
+    assert st[2]["covers"].keys() == {1} and st[3]["covers"].keys() == {2}
+    assert [st[i]["layer"] for i in (3, 2, 1)] == [0, 1, 2]
+    assert st[3]["is_top"] and not st[2]["is_top"] and not st[1]["is_top"]
+    assert st[4]["is_top"] and st[5]["is_top"]  # touching is not covering
+    assert st[1]["occluded_by_scene"] > 0  # the rim is recorded but does not make part 1 "covered"
+    # interlocked parts (each covers the other somewhere) share a layer instead of counting up around the loop
+    ids2 = np.zeros((40, 80), np.int64)
+    am = {1: np.zeros((40, 80), bool), 2: np.zeros((40, 80), bool), 3: np.zeros((40, 80), bool)}
+    am[1][5:35, 5:75] = True
+    am[2][5:35, 5:75] = True
+    am[3][10:30, 30:50] = True  # lies on both
+    ids2[5:35, 5:40], ids2[5:35, 40:75] = 1, 2  # 1 on top at the left, 2 on top at the right
+    ids2[10:30, 30:50] = 3
+    st2 = L.stacking(ids2, am, min_px=20)
+    assert st2[1]["occluded_by"].keys() == {2, 3} and st2[2]["occluded_by"].keys() == {1, 3}
+    assert st2[3]["layer"] == 0 and st2[1]["layer"] == st2[2]["layer"] == 1
+    # a tiny overlap below the thresholds does not count
+    tiny = L.stacking(ids, amodal, min_px=10_000)
+    assert all(d["is_top"] for d in tiny.values())
 
 
 def test_edge_image_marks_geometry_not_smooth_surfaces():

@@ -177,6 +177,37 @@ scripts/run_pipeline.sh --cad assets/lego --name lego_480 --clips 1 --res 480 --
 - **SSH:** the Spark password is asked once per run (`ssh-copy-id h@100.123.185.58` removes the prompt).
   `ISAACLAB_DIR` overrides the Isaac Lab checkout (default `../IsaacLab`).
 
+## Pick training data (which part is on top)
+
+With `stacking` in `dataset.annotations` (default) every part in every frame gets: `occluded_by` and `covers`
+(`{instance_id: pixels}`, only overlaps of at least `dataset.stacking_min_px` pixels and `stacking_min_fraction` of
+the part), `occluded_by_scene` (pixels hidden by unlabelled geometry such as a bin rim; does not count), `layer`
+(0 = nothing lies on it, n = covered only by parts of lower layers), `is_top` (layer 0) and `mask_amodal_rle` (the
+whole silhouette, hidden parts included, rasterized from the CAD mesh). Parts that only touch do not cover each other.
+
+Parts only overlap in piles. The built-in placement keeps parts apart; for piles use **drop mode** (below) or a USD
+scene whose parts are kept as in the scene (**Parts in scene**, *keep*), e.g. a pile settled with
+`assets/scenes/yoke_basket/settle_pile.py`.
+
+**Drop mode** (Dataset section: **Pile**, or `scene.drop.enabled: true`): every clip drops its CAD parts with PhysX
+onto the placement surface, so every clip shows a new, physically settled pile (about 5 s per clip for 10 large
+parts). The parts start at random orientations packed closely above the placement area, settle inside invisible walls
+around that area, then settle again with the walls lowered to `scene.drop.wall_height` (the bin height; 0 = open
+heap) so parts leaning on the walls fall into the pile. Parts start with their whole extent inside the walls; parts
+that end up outside the walls or above the wall top (2 cm tolerance) are left out of the clip.
+For piles of a single CAD part raise **each part up to N times** (`scene.max_instances_per_class`, default 3).
+Settings: `scene.drop.settle_time`, `collision` (`convexDecomposition` or the faster `convexHull`), `friction`,
+`density`. All physics lives in a temporary layer; only the resting poses remain. Example: CAD folder
+`assets/yoke2`, an empty basket scene with the surface on its floor, walls = basket height.
+
+- **See it:** Videos tab, an Isaac Sim (or Cosmos) clip, view **rgb + top parts**: TOP parts green, covered parts
+  orange to red by layer (L1, L2, ...) with the outline of their hidden part. Or
+  `scripts/visualize.py output/NAME --stacking --all --video` (writes `viz/stacking_rgb/`).
+- **Export:** Pipeline tab, **Pick training data**, **Export pick COCO**, or
+  `scripts/export_pick_coco.py output/NAME [--image_dir rgb rgb_cosmos]`: COCO with `<class>_top` and
+  `<class>_covered` (plus `is_top` and `layer` per annotation) in `annotations/coco_pick_<images>.json`, ready for
+  instance segmentation models (YOLO-seg, Mask R-CNN, ...).
+
 ## Recorded robot demos (Isaac Lab / Mimic HDF5)
 
 Demos recorded with Isaac Lab (teleop, Mimic `generate_dataset.py`) can go through Cosmos the same way, so a VLA can be
@@ -505,6 +536,11 @@ ignored once the built-in defaults have set a negative prompt, and it is resolve
   highest weight); edge was softer, segmentation lost holes, blur kept the render's colors. Its guidance is
   fixed at 1, so the prompt changes tone and lighting only mildly. Write prompts that name materials and
   lighting, not shapes or counts ("wooden slats" makes Cosmos draw its own slats); the controls give the shapes.
+- **Depth detail** (GUI default 6, `--depth-detail`, default 0 on the command line): the depth control is 8 bits
+  over the whole floor-to-pile range, a few mm per grey level, so ribs, pads and chamfers are barely visible
+  steps and Cosmos draws flat parts. The boost adds the fine relief back (difference to an edge-preserving
+  smoothing, amplified), without halos at the steps between parts. On a yoke pile with Sim-Transfer it brought
+  out ribs, pads and holes the plain depth lost; shading the relief instead made Cosmos paint grey clay.
 - **Looks:** the default looks in `configs/cosmos/prompts/` (`machine_shop`, `electronics_assembly`,
   `tending_cell_dim`) are scene-neutral: lighting, materials and image style only, so they fit CAD scenes,
   USD scenes and recorded demos alike. Scene-specific looks live in their own folder, so **all looks** does

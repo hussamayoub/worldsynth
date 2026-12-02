@@ -121,6 +121,98 @@ def encode_normals(normals: np.ndarray) -> np.ndarray:
     return np.clip((normals + 1.0) * 127.5, 0, 255).astype(np.uint8)
 
 
+def stacking(
+    instance: np.ndarray,
+    amodal: dict[int, np.ndarray],
+    min_px: int = 50,
+    min_fraction: float = 0.01,
+    contact_px: int = 2,
+) -> dict[int, dict]:
+    """Who covers whom in a rendered frame, for picking the parts nothing lies on.
+
+    A part's hidden pixels are its amodal silhouette (``amodal``, the whole part ignoring all others) minus where it
+    is visible. The visible instance at each hidden pixel is the part (or scene geometry, id 0) covering it there.
+    Silhouettes are eroded by ``contact_px`` first, so parts that merely touch do not count as covering each other.
+
+    Args:
+        instance: Visible instance id per pixel [H, W], 0 = no labelled part.
+        amodal: Instance id -> amodal silhouette inside the image, boolean [H, W].
+        min_px, min_fraction: A part counts as covered by another when that one hides at least ``min_px`` pixels and
+            ``min_fraction`` of the part's silhouette.
+        contact_px: Erosion of the silhouettes [px] before counting.
+
+    Returns:
+        Instance id -> ``occluded_by`` {id: px} and ``covers`` {id: px} (only pairs that count), ``occluded_by_scene``
+        [px] (hidden by unlabelled geometry such as a bin rim; does not affect ``is_top``), ``layer`` (0 = nothing
+        covers it, n = covered only by parts of layers < n) and ``is_top`` (layer 0).
+    """
+    import cv2
+
+    kernel = np.ones((2 * contact_px + 1, 2 * contact_px + 1), np.uint8)
+    out = {i: {"occluded_by": {}, "covers": {}, "occluded_by_scene": 0} for i in amodal}
+    for i, sil in amodal.items():
+        core = cv2.erode(sil.astype(np.uint8), kernel) > 0 if contact_px > 0 else sil
+        hidden = core & (instance != i)
+        if not hidden.any():
+            continue
+        ids, counts = np.unique(instance[hidden], return_counts=True)
+        need = max(min_px, min_fraction * int(sil.sum()))
+        for j, n in zip(ids.tolist(), counts.tolist(), strict=True):
+            if j == 0:
+                out[i]["occluded_by_scene"] = n
+            elif j in out and n >= need:
+                out[i]["occluded_by"][j] = n
+                out[j]["covers"][i] = n
+    # layers: longest chain of parts lying on a part. Interlocked parts (curved parts crossing over and under each
+    # other: a covers b and b covers a, also around longer loops) share one layer
+    group = _cycle_groups({i: set(d["occluded_by"]) for i, d in out.items()})
+    above = {g: set() for g in set(group.values())}
+    for i, d in out.items():
+        above[group[i]].update(group[j] for j in d["occluded_by"] if group[j] != group[i])
+    layer_of: dict[int, int] = {}
+
+    def depth(g: int) -> int:
+        if g not in layer_of:
+            layer_of[g] = max((depth(h) + 1 for h in above[g]), default=0)
+        return layer_of[g]
+
+    layer = {i: depth(group[i]) for i in out}
+    for i in out:
+        out[i]["layer"] = layer[i]
+        out[i]["is_top"] = not out[i]["occluded_by"]
+    return out
+
+
+def _cycle_groups(edges: dict[int, set[int]]) -> dict[int, int]:
+    """Strongly connected components (Tarjan): node -> group id; nodes on a common cycle share a group."""
+    index, low, stack, on_stack, group = {}, {}, [], set(), {}
+    counter = [0]
+
+    def visit(v: int):
+        index[v] = low[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in edges.get(v, ()):
+            if w not in index:
+                visit(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                group[w] = v
+                if w == v:
+                    break
+
+    for v in edges:
+        if v not in index:
+            visit(v)
+    return group
+
+
 def edge_image(
     instance_ids: np.ndarray,
     depth: np.ndarray | None = None,
@@ -179,11 +271,20 @@ def edge_image(
 # COCO
 
 
-def build_coco(dataset_dir: str | Path, image_dir: str | list[str] = "rgb", out_path: str | Path | None = None) -> dict:
+def build_coco(
+    dataset_dir: str | Path,
+    image_dir: str | list[str] = "rgb",
+    out_path: str | Path | None = None,
+    pick: bool = False,
+) -> dict:
     """Aggregate the per-frame label files of a dataset into one COCO file.
 
     Objects flagged ``ignore`` (too occluded or tiny) become ``iscrowd=1`` regions so COCO evaluation ignores them
     instead of counting detections on them as false positives.
+
+    With ``pick`` every class is split into ``<class>_top`` (nothing lies on the part: ``is_top`` of the ``stacking``
+    labels) and ``<class>_covered``, so an instance segmentation model learns which parts can be picked first; each
+    annotation also carries ``is_top`` and ``layer``. Default file ``coco_pick_<image_dir>.json``.
 
     Args:
         dataset_dir: WorldSynth dataset root (contains ``dataset.json`` and ``clips/``).
@@ -195,6 +296,12 @@ def build_coco(dataset_dir: str | Path, image_dir: str | list[str] = "rgb", out_
     image_dirs = [image_dir] if isinstance(image_dir, str) else list(image_dir)
     meta = json.loads((dataset_dir / "dataset.json").read_text())
     categories = [{"id": c["id"], "name": c["name"], "supercategory": "part"} for c in meta["categories"]]
+    if pick:  # class id k -> 2k-1 = <class>_top, 2k = <class>_covered
+        categories = [
+            {"id": 2 * c["id"] - 1 + covered, "name": f"{c['name']}_{'covered' if covered else 'top'}",
+             "supercategory": c["name"]}
+            for c in meta["categories"] for covered in (0, 1)
+        ]  # fmt: skip
     images, annotations = [], []
     jobs = [
         (clip_dir, label_file, d)
@@ -226,11 +333,19 @@ def build_coco(dataset_dir: str | Path, image_dir: str | list[str] = "rgb", out_
             seg = obj["mask_rle"]
             if not obj["ignore"] and meta.get("coco_segmentation", "rle") == "polygon":
                 seg = mask_to_polygons(rle_decode(seg)) or seg
+            category = obj["class_id"]
+            if pick:
+                if "is_top" not in obj:
+                    raise ValueError(
+                        f"{label_file} has no stacking labels; generate the dataset with 'stacking' in "
+                        "dataset.annotations to export pick training data"
+                    )
+                category = 2 * obj["class_id"] - 1 + (not obj["is_top"])
             annotations.append(
                 {
                     "id": len(annotations) + 1,
                     "image_id": image_id,
-                    "category_id": obj["class_id"],
+                    "category_id": category,
                     "bbox": [x0, y0, x1 - x0, y1 - y0],
                     "area": obj["pixel_area"],
                     "segmentation": seg,
@@ -238,6 +353,7 @@ def build_coco(dataset_dir: str | Path, image_dir: str | list[str] = "rgb", out_
                     "instance_id": obj["instance_id"],
                     "visible_fraction": obj.get("visible_fraction", 1.0),
                 }
+                | ({"is_top": obj["is_top"], "layer": obj["layer"]} if pick else {})
             )
     coco = {
         "info": {"description": f"WorldSynth dataset {dataset_dir.name} ({', '.join(image_dirs)})", "version": "1.0"},
@@ -245,7 +361,7 @@ def build_coco(dataset_dir: str | Path, image_dir: str | list[str] = "rgb", out_
         "annotations": annotations,
         "categories": categories,
     }
-    default_name = f"coco_{'+'.join(image_dirs)}.json"
+    default_name = f"coco_{'pick_' if pick else ''}{'+'.join(image_dirs)}.json"
     out_path = Path(out_path) if out_path else dataset_dir / "annotations" / default_name
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(coco))

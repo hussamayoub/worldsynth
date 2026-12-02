@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from worldsynth.viz import draw
+from worldsynth.viz import draw, draw_stacking
 
 
 def clip_dir_of(root: Path, clip: str) -> Path:
@@ -61,6 +61,12 @@ def main():
         "--side_by_side", action="store_true", help="Write render | image_dir | labels videos (all frames)."
     )
     parser.add_argument("--all_clips", action="store_true", help="Every clip that has the image_dir images.")
+    parser.add_argument(
+        "--stacking",
+        action="store_true",
+        help="Pick view: parts nothing lies on (TOP, green) and covered parts by layer; "
+        "writes viz/stacking_<image_dir>/.",
+    )
     args = parser.parse_args()
 
     root = Path(args.dataset)
@@ -69,7 +75,7 @@ def main():
     if args.side_by_side:
         side_by_side(root, args.image_dir, args.clip)
         return
-    out_dir = root / "viz" / args.image_dir
+    out_dir = root / "viz" / (f"stacking_{args.image_dir}" if args.stacking else args.image_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     fps = json.loads((root / "dataset.json").read_text())["config"]["dataset"]["fps"]
     for clip in args.clip:
@@ -84,7 +90,7 @@ def main():
             if img is None:
                 print(f"missing image for {lf}")
                 continue
-            vis = draw(img, label)
+            vis = (draw_stacking if args.stacking else draw)(img, label)
             if args.video:
                 frames.append(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
             else:

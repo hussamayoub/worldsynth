@@ -1,0 +1,67 @@
+{
+
+  "subjects": [
+
+    {
+
+      "description": "Real forged steel yokes in a plastic-lined wire-mesh crate",
+
+      "appearance_details": "grey, matte forged steel with a fine, slightly rough scale texture, soft highlights on the curved surfaces and a few small light scratches;  no paint, no rust on the parts",
+
+      "relationship": "The parts lie on and against each other exactly where they are",
+
+      "location": "Inside a crate with wire-mesh walls and floor and a rusty steel angle-iron frame; the crate is lined with a thin, clear, wrinkled plastic bag that covers the mesh and folds over the rim",
+
+      "relative_size": "As in the scene",
+
+      "pose": "Each part keeps its pose",
+
+      "action": "Nothing moves"
+
+    }
+
+  ],
+
+  "background_setting": "A plain, clean, light grey, almost white factory floor around the crate",
+
+  "lighting": {
+
+    "conditions": "Bright, flat, diffuse factory daylight",
+
+    "direction": "From above, evenly",
+
+    "shadows": "Soft, low-contrast shadows between the parts; soft white reflections on the plastic film"
+
+  },
+
+  "aesthetics": {
+
+    "composition": "Exactly the composition of the scene; nothing added, removed or moved",
+
+    "color_scheme": "Dark steel grey parts, transparent plastic with white highlights, rust-brown and grey crate frame, light grey floor",
+
+    "mood_atmosphere": "Plain, practical factory documentation"
+
+  },
+
+  "cinematography": {
+
+    "camera_motion": "Exactly as given; no added shake",
+
+    "framing": "Exactly as given",
+
+    "camera_angle": "Exactly as given, looking down into the crate",
+
+    "depth_of_field": "Deep focus, everything sharp",
+
+    "lens_focal_length": "Phone camera, natural perspective"
+
+  },
+
+  "style_medium": "Unedited photo taken with a phone in a factory",
+
+  "artistic_style": "Photorealistic real-world photo: real materials, natural light, accurate colors, ordinary signs of use. Keep every shape, outline and position; change only materials, lighting and surface detail",
+
+  "context": "Photo of a crate of forged yokes waiting to be picked by a robot"
+
+}

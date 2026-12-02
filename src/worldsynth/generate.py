@@ -162,9 +162,20 @@ def sample_clip(
         sp = scene.scene_part(entries[i].part.scene_prim)
         fp = R.footprint(sp.vertices, sp.pose[:3, :3])
         occupied.append((sp.pose[:2, 3] + fp.center_xy, fp.radius))
-    poses = R.place_on_table(
-        rng, footprints, scene.placement_area, scene.table_z, cfg.scene.min_spacing, occupied=occupied
-    )
+    if cfg.scene.drop.enabled:
+        # CAD parts are dropped into a pile after build_clip (see drop.py); only scene parts are placed here
+        scene_idx = [k for k, idx in enumerate(chosen) if entries[idx].part.scene_prim is not None]
+        placed = R.place_on_table(
+            rng, [footprints[k] for k in scene_idx], scene.placement_area, scene.table_z, cfg.scene.min_spacing,
+            occupied=occupied,
+        )  # fmt: skip
+        poses = [np.eye(4)] * len(chosen)
+        for k, pose in zip(scene_idx, placed, strict=True):
+            poses[k] = pose
+    else:
+        poses = R.place_on_table(
+            rng, footprints, scene.placement_area, scene.table_z, cfg.scene.min_spacing, occupied=occupied
+        )
     parts = [
         {"entry": idx, "pose": pose, "material": R.sample_part_material(rng, cfg.randomization.part_material)}
         for idx, pose in zip(chosen, poses, strict=True)
@@ -240,6 +251,43 @@ def build_clip(scene: WorkcellScene, clip: dict, entries: list[PartEntry]) -> tu
     return objects, background
 
 
+def drop_clip(
+    scene: WorkcellScene,
+    clip: dict,
+    entries: list[PartEntry],
+    objects: list[SceneObject],
+    background: dict[str, int],
+    cfg: WorldSynthCfg,
+    clip_idx: int,
+) -> list[SceneObject]:
+    """Drop the clip's CAD parts into a pile (scene.drop) and update their poses; parts that left the placement area
+    are removed from the stage and the clip."""
+    from pxr import UsdGeom
+
+    from .drop import drop_parts
+    from .scene import CLUTTER_ROOT, set_transform
+
+    cad = [o for o, p in zip(objects, clip["parts"], strict=True) if entries[p["entry"]].part.scene_prim is None]
+    if not cad:
+        return objects
+    specs = [(o.prim_path, o.vertices) for o in cad]
+    clutter = [path for path in background if path.startswith(CLUTTER_ROOT)]
+    rng = np.random.default_rng([cfg.output.seed, clip_idx, 2])  # own stream: drop settings leave the rest unchanged
+    rest = drop_parts(scene.stage, rng, specs, clutter, scene.placement_area, scene.table_z, cfg.scene.drop)
+    keep_objects, keep_parts = [], []
+    for o, p in zip(objects, clip["parts"], strict=True):
+        if o.prim_path in rest:
+            if rest[o.prim_path] is None:  # hidden, not removed: removing it left a stale copy in the renderer
+                UsdGeom.Imageable(scene.stage.GetPrimAtPath(o.prim_path)).MakeInvisible()
+                continue
+            o.T_world_obj = p["pose"] = rest[o.prim_path]
+            set_transform(scene.stage.GetPrimAtPath(o.prim_path), o.T_world_obj)
+        keep_objects.append(o)
+        keep_parts.append(p)
+    clip["parts"] = keep_parts
+    return keep_objects
+
+
 def _clip_record(clip: dict, entries: list[PartEntry], objects: list[SceneObject], camera: dict) -> dict:
     """JSON-friendly description of a clip's randomization, kept for ablations and failure analysis."""
     return {
@@ -303,6 +351,8 @@ def run(cfg: WorldSynthCfg):
             "clutter 2000+",
             "normals": "normals/*.png RGB = (n + 1) / 2 * 255, camera frame",
             "edges": "edges/*.png uint8, 255 = geometry edge (part outlines and surface creases), 0 = none",
+            "stacking": "per object: occluded_by / covers {instance_id: px}, occluded_by_scene [px], "
+            "layer (0 = nothing lies on it), is_top, mask_amodal_rle (whole silhouette incl. hidden parts)",
             "bbox_2d": "[x_min, y_min, x_max, y_max] in pixels, max exclusive",
         },
         "coco_segmentation": cfg.dataset.coco_segmentation,
@@ -330,6 +380,8 @@ def run(cfg: WorldSynthCfg):
         clip = sample_clip(rng, cfg, entries, scene, clip_idx)
         kept_paths = {entries[p["entry"]].part.scene_prim for p in clip["parts"] if p["pose"] is None}
         objects, background = build_clip(scene, clip, entries)
+        if cfg.scene.drop.enabled:
+            objects = drop_clip(scene, clip, entries, objects, background, cfg, clip_idx)
         if scene.scene_camera is not None:
             t0, focal, _ = scene.scene_camera
             target = R.look_target(t0, scene.table_z)
@@ -362,6 +414,11 @@ def run(cfg: WorldSynthCfg):
                 k,
                 normals_world=data["normals"],
                 edges=data["edges"],
+                stacking=(
+                    {"min_px": ds.stacking_min_px, "min_fraction": ds.stacking_min_fraction}
+                    if "stacking" in ds.annotations
+                    else None
+                ),
                 background_ids=background if "segmentation" in ds.annotations else None,
                 min_visible_fraction=ds.min_visible_fraction,
             )

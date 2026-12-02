@@ -60,20 +60,44 @@ class DatasetCfg:
     """Render subframes per captured frame; more removes RTX denoiser ghosting after scene changes."""
     warmup_frames: int = 4
     """Frames rendered and discarded after building a clip so materials and textures are loaded."""
-    annotations: list[str] = field(default_factory=lambda: ["depth", "segmentation", "edges"])
+    annotations: list[str] = field(default_factory=lambda: ["depth", "segmentation", "edges", "stacking"])
     """Optional outputs besides rgb, instance/semantic masks and the box/pose labels (always written):
     ``depth``, ``segmentation`` (whole scene, needed for the Cosmos seg control), ``normals`` and ``edges``
     (geometry edges for the Cosmos edge control: instance outlines, depth steps and surface creases computed from
-    the rendered depth and normals, without the materials' reflections; see ``edge_crease_angle``)."""
+    the rendered depth and normals, without the materials' reflections; see ``edge_crease_angle``) and ``stacking``
+    (per part: which parts cover it and which it covers, its layer in the pile and ``is_top`` when nothing lies on
+    it, plus the amodal mask; see ``stacking_min_px``)."""
     edge_crease_angle: float = 30.0
     """Smallest bend between neighbouring surface normals drawn as an edge [deg]. Lower adds softer creases (and
     eventually facets of curved surfaces), higher keeps only sharp edges."""
+    stacking_min_px: int = 50
+    """A part counts as covered by another when that one hides at least this many pixels of it ..."""
+    stacking_min_fraction: float = 0.01
+    """... and at least this share of its silhouette (smaller overlaps are edge pixels, not parts lying on it)."""
     edge_depth_jump: float = 0.02
     """Smallest depth step between neighbouring pixels drawn as an edge, relative to the nearer depth."""
     min_visible_fraction: float = 0.05
     """Objects whose visible fraction (1 - occlusion) is below this are flagged ``ignore`` in the labels."""
     coco_segmentation: str = "rle"
     """COCO mask encoding: ``rle`` (exact, compressed RLE) or ``polygon``."""
+
+
+@dataclass
+class DropCfg:
+    enabled: bool = False
+    """Drop the clip's CAD parts with physics into a pile on the placement surface instead of placing them side by
+    side: every clip shows a new pile, with parts lying on each other (see the ``stacking`` labels)."""
+    wall_height: float = 0.4
+    """Invisible walls around the placement area while the parts settle [m above the surface]; set it to the height
+    of the bin or basket the parts are in, 0 for an open heap. Parts that end up outside the walls or above their top
+    are left out of the clip."""
+    settle_time: float = 3.0
+    """Simulated time for the parts to come to rest [s]."""
+    collision: str = "convexDecomposition"
+    """PhysX collision shape of the parts: ``convexDecomposition`` (parts can interlock) or ``convexHull`` (faster)."""
+    friction: float = 0.6
+    density: float = 7800.0
+    """[kg/m^3]; steel by default."""
 
 
 @dataclass
@@ -117,6 +141,7 @@ class SceneCfg:
     (CAD z axis up)."""
     min_spacing: float = 0.01
     """Extra clearance between part footprints [m]."""
+    drop: DropCfg = field(default_factory=DropCfg)
 
 
 @dataclass
@@ -133,6 +158,9 @@ class LightingCfg:
 
 @dataclass
 class PartMaterialCfg:
+    style: str = "random"
+    """``random``: sampled metals and paints (below); ``forged_steel``: every part dark grey, rough forged steel with a
+    slight per-part variation (the other keys are ignored)."""
     randomize_prob: float = 0.8
     """Probability that a part gets a sampled material instead of the material from the CAD file."""
     metal_prob: float = 0.6

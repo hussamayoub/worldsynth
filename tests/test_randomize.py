@@ -115,3 +115,48 @@ def test_view_footprint_of_downward_camera():
     (x0, x1), (y0, y1) = R.view_footprint(t, 20.0, 20.0, 2.0, 0.0, fill=1.0)
     # horizontal field: aperture / focal = 1 -> 1 m wide at 1 m; aspect 2 -> 0.5 m tall
     assert (x0, x1) == pytest.approx((-0.5, 0.5)) and (y0, y1) == pytest.approx((-0.25, 0.25))
+
+
+def test_drop_start_poses_inside_area_and_stacked():
+    from worldsynth.drop import inside_area, random_rotation, start_poses
+
+    rng = np.random.default_rng(0)
+    rod = np.array([[x, y, z] for x in (-0.45, 0.45) for y in (-0.06, 0.06) for z in (-0.05, 0.05)])  # 0.9 m long
+    area = ((-0.8, 0.8), (-0.55, 0.55))  # a 1.6 x 1.1 m basket
+    poses = start_poses(rng, [rod] * 12, area, floor=0.1)
+    boxes = []
+    for t in poses:
+        pts = rod @ t[:3, :3].T + t[:3, 3]
+        assert inside_area(t, rod, area, floor=0.1, tol=1e-9)  # the whole part starts inside the walls
+        assert pts[:, 2].min() >= 0.1
+        boxes.append((pts.min(axis=0), pts.max(axis=0)))
+    for i, (alo, ahi) in enumerate(boxes):  # start boxes do not overlap
+        for blo, bhi in boxes[:i]:
+            assert not (np.all(alo < bhi - 1e-9) and np.all(blo < ahi - 1e-9))
+    # long parts start lying in a few layers, not in a column of 12
+    assert max(b[1][2] for b in boxes) < 0.1 + 12 * 0.9 / 2
+    # a part counts as in the box only if all its points are inside the area
+    pose = np.eye(4)
+    pose[:3, 3] = [0.0, 0.0, 0.2]
+    assert inside_area(pose, rod, area, floor=0.1)
+    pose[0, 3] = 0.6  # one end 0.25 m past the wall at x = 0.8
+    assert not inside_area(pose, rod, area, floor=0.1)
+    pose[0, 3], pose[2, 3] = 0.0, 0.6
+    pose[:3, :3] = [[0, 0, -1], [0, 1, 0], [1, 0, 0]]  # standing up: z 0.15 .. 1.05
+    assert inside_area(pose, rod, area, floor=0.1) and not inside_area(pose, rod, area, floor=0.1, top=0.5)
+    r = random_rotation(rng)
+    np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-12)
+    assert np.isclose(np.linalg.det(r), 1.0)
+
+
+def test_forged_steel_parts_are_dark_rough_steel():
+    from worldsynth.config import PartMaterialCfg
+
+    rng = np.random.default_rng(0)
+    mats = [R.sample_part_material(rng, PartMaterialCfg(style="forged_steel", randomize_prob=0.0)) for _ in range(50)]
+    assert all(m is not None and m["kind"] == "forged_steel" for m in mats)  # every part, randomize_prob ignored
+    colors = np.array([m["diffuseColor"] for m in mats])
+    assert colors.max() < 0.3 and np.ptp(colors, axis=1).max() < 0.03  # dark, no tint
+    assert min(m["roughness"] for m in mats) >= 0.6
+    with pytest.raises(ValueError, match="forged_steel"):
+        R.sample_part_material(rng, PartMaterialCfg(style="chrome"))

@@ -526,10 +526,32 @@ class MainWindow(QMainWindow):
         f = self.section("Dataset")
         f.addRow("Size", hbox(self.bind("clips", spin(1, 10000)), "clips", self.bind("frames", spin(1, 241)),
                               "frames per clip"))  # fmt: skip
-        f.addRow("Parts per clip", hbox(self.bind("parts_min", spin(1, 50)), "to", self.bind("parts_max", spin(1, 50))))
+        f.addRow("Parts per clip", hbox(self.bind("parts_min", spin(1, 50)), "to", self.bind("parts_max", spin(1, 50)),
+                                        "each part up to", self.bind("max_copies", spin(1, 50)), "times"))  # fmt: skip
+        f.addRow("Pile", hbox(self.bind("drop", QCheckBox("drop the CAD parts into a pile (physics), walls")),
+                              self.bind("drop_wall_height", dspin(0, 3, 0.05)), "m"))  # fmt: skip
+        f.addRow("", label("every clip a new pile, with parts lying on each other (pick training data). The walls "
+                           "stand around the placement area: set them to the bin height, 0 for an open heap. Parts "
+                           "that end up outside the walls or above them are left out of the clip."))  # fmt: skip
+        material_box = QComboBox()
+        material_box.addItems(["forged_steel", "random"])
+        f.addRow("Part material", self.bind("part_material", material_box))
+        f.addRow("", label("forged_steel: dark grey, rough steel like real forgings (lets the blur control keep "
+                           "realistic colors); random: sampled metals and colored paints"))  # fmt: skip
         f.addRow("Clutter", hbox(self.bind("clutter", QCheckBox("on,")), self.bind("clutter_min", spin(0, 50)), "to",
                                  self.bind("clutter_max", spin(0, 50)), "items"))  # fmt: skip
         f.addRow("", label("all other settings: Configuration tab"))
+
+        f = self.section("Pick training data")
+        self.pick_box = QComboBox()
+        self.pick_box.addItems(["rgb", "rgb_cosmos", "rgb+rgb_cosmos"])
+        export = QPushButton("Export pick COCO")
+        export.clicked.connect(self.export_pick_coco)
+        f.addRow("Images", hbox(self.bind("pick_images", self.pick_box), export))
+        f.addRow("", label("COCO with &lt;class&gt;_top (nothing lies on the part) and &lt;class&gt;_covered, from "
+                           "the stacking labels; written to &lt;dataset&gt;/annotations/coco_pick_&lt;images&gt;.json. "
+                           "See them: Videos tab, Isaac Sim clip, view 'rgb + top parts'. Parts only overlap in piles "
+                           "(a USD scene with parts kept as in the scene)."))  # fmt: skip
 
         f = self.section("Cosmos Transfer")
         f.addRow("Resolution", self.radios("resolution", [("256", "256 (fast, ~3 min/clip)"),
@@ -558,6 +580,8 @@ class MainWindow(QMainWindow):
         self.model_box.currentTextChanged.connect(lambda _t: self.update_control_note())
         f.addRow("Edges from", self.radios("edge_source", [("render", "render geometry (no reflections)"),
                                                            ("cosmos", "Canny on the rgb render")]))  # fmt: skip
+        f.addRow("Depth detail", hbox(self.bind("depth_detail", dspin(0, 12, 1, 1)),
+                                      "boosts ribs, pads, chamfers in the depth control (0 = plain)"))  # fmt: skip
         self.blur_box = QComboBox()
         self.blur_box.addItems(["very_low", "low", "medium", "high", "very_high"])
         f.addRow("Blur strength", hbox(self.bind("blur_strength", self.blur_box), "lower keeps more detail"))
@@ -609,7 +633,7 @@ class MainWindow(QMainWindow):
     def update_source_state(self):
         demos = self.fields["source"][0]() == "demos"
         for title, box in self.sections.items():
-            box.setVisible(title not in (("Parts (CAD / STL folder)", "Scene", "Dataset") if demos
+            box.setVisible(title not in (("Parts (CAD / STL folder)", "Scene", "Dataset", "Pick training data") if demos
                                          else ("Results (demos)",)))  # fmt: skip
         self.demo_box.setVisible(demos)
         self.step_btns[0].setText("1 Import demos" if demos else "1 Generate (Isaac Sim)")
@@ -837,9 +861,16 @@ class MainWindow(QMainWindow):
         lay.addWidget(label(PROMPTS_HINT))
         self.look_editor = PromptEditor(self, "Look prompt (positive)", self.look_options)
         self.neg_editor = PromptEditor(self, "Negative prompt", self.negatives)
-        first = next((o for o in self.look_options if o.startswith("configs/cosmos/prompts/")), None)
-        if first:
-            self.look_editor.pick.setCurrentText(first)
+        # show the look the runs use (the first default look when they use all of them)
+        def show_used_look(text: str):
+            used = text if text != g.ALL_LOOKS else next(
+                (o for o in self.look_options if o.startswith("configs/cosmos/prompts/")), None
+            )
+            if used in self.look_options:
+                self.look_editor.pick.setCurrentText(used)
+
+        show_used_look(self.look_box.currentText())
+        self.look_box.currentTextChanged.connect(show_used_look)
         # the negative prompt shown here is the one the run uses
         self.neg_editor.pick.currentTextChanged.connect(self.negative_box.setCurrentText)
         lay.addWidget(self.look_editor, 3)
@@ -1126,6 +1157,13 @@ class MainWindow(QMainWindow):
 
         self.start(g.preview_command(s, config, out, g.isaaclab_python()), env,
                    "rendering preview (Isaac Sim starts, ~30 s)...", done, quiet=True)  # fmt: skip
+
+    def export_pick_coco(self):
+        s = self.settings()
+        if not (g.dataset_path(s) / "dataset.json").exists():
+            self.error(f"No dataset in {g.dataset_path(s)} yet; run step 1 (Generate) first.")
+            return
+        self.start(g.pick_export_command(s), dict(os.environ), f"exporting pick COCO ({s.name})...")
 
     def run_stages(self, stages: tuple[str, ...]):
         s = self.settings()

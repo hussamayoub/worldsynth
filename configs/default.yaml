@@ -27,11 +27,13 @@ dataset:
   path_tracing_spp: 64
   rt_subframes: 8             # render subframes per frame (removes denoiser ghosting)
   warmup_frames: 4
-  annotations: [depth, segmentation, edges]  # extra outputs; add normals if needed. rgb, instance, semantic,
-                                      # boxes and poses are always written. depth, segmentation and edges feed the
-                                      # Cosmos controls (edges: geometry edges instead of Canny on the rgb render).
+  annotations: [depth, segmentation, edges, stacking]  # extra outputs; add normals if needed. rgb, instance,
+                                      # semantic, boxes and poses are always written. depth, segmentation and edges
+                                      # feed the Cosmos controls; stacking labels which parts lie on which (is_top).
   edge_crease_angle: 30.0             # [deg] normal bend drawn as an edge; lower = more creases
   edge_depth_jump: 0.02               # depth step drawn as an edge, relative to the nearer depth
+  stacking_min_px: 50                 # a part is covered when another hides >= this many of its pixels ...
+  stacking_min_fraction: 0.01         # ... and >= this share of it (smaller overlaps are edge pixels)
   min_visible_fraction: 0.05  # objects less visible than this are flagged ignore (iscrowd in COCO)
   coco_segmentation: rle      # rle (exact) | polygon
 
@@ -52,6 +54,13 @@ scene:
   placement_area: [[-0.3, 0.3], [-0.2, 0.2]]  # x, y range on the table top
   pose_mode: stable           # stable (physical resting poses) | flat (6 box faces) | upright (CAD z up)
   min_spacing: 0.01
+  drop:                       # pile mode: drop the CAD parts with physics instead of placing them side by side
+    enabled: false
+    wall_height: 0.4          # invisible walls around the placement area [m]; bin/basket height, 0 = open heap
+    settle_time: 3.0          # simulated seconds until the parts rest
+    collision: convexDecomposition  # convexDecomposition (parts can interlock) | convexHull (faster)
+    friction: 0.6
+    density: 7800.0           # kg/m^3 (steel)
 
 randomization:
   lighting:
@@ -63,6 +72,7 @@ randomization:
     light_height: [1.6, 2.6]
     light_size: [0.2, 1.2]
   part_material:
+    style: random             # random (keys below) | forged_steel (all parts dark, rough forged steel)
     randomize_prob: 0.8       # else keep the CAD material
     metal_prob: 0.6           # metal vs painted/anodized/plastic
     metal_roughness: [0.15, 0.55]

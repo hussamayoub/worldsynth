@@ -91,13 +91,24 @@ class GuiSettings:
     frames: int = 61
     parts_min: int = 3
     parts_max: int = 8
+    drop: bool = False
+    """Drop the CAD parts into a pile with physics (scene.drop) instead of placing them side by side."""
+    drop_wall_height: float = 0.4
+    """Invisible walls around the placement area while the parts settle [m]; bin height, 0 = open heap."""
+    max_copies: int = 3
+    """How often one CAD part can appear in a clip (scene.max_instances_per_class); raise it for piles of one part."""
+    part_material: str = "forged_steel"
+    """``forged_steel``: every part dark grey, rough forged steel (like the real yokes); ``random``: sampled metals and
+    paints (randomization.part_material)."""
     clutter: bool = True
     clutter_min: int = 0
     clutter_max: int = 8
     resolution: str = "480"
     steps: int = 50
     looks: int = 1
-    prompt: str = ALL_LOOKS
+    prompt: str = "configs/cosmos/yoke_basket/yoke_crate_real.json"
+    """Look prompt of the runs: one file (default: the real yoke crate, dark matte steel in a rusty wire-mesh crate on
+    a light floor) or ``ALL_LOOKS``, the scene-neutral looks of ``configs/cosmos/prompts`` in turn."""
     negative: str = "configs/cosmos/negative_prompt.json"
     cosmos_model: str = "Cosmos3-Nano-Sim-Transfer"
     """``Cosmos3-Nano`` (mixes the controls) or ``Cosmos3-Nano-Sim-Transfer`` (480 only; uses the control with the
@@ -106,6 +117,9 @@ class GuiSettings:
     """Cosmos control weights; they are relative to each other (Cosmos mixes the controls by weight), 0 = off.
     Depth is highest by default: with Sim-Transfer it kept the parts' shapes best in the yoke tests."""
     depth_weight: float = 1.0
+    depth_detail: float = 6.0
+    """Amplify the parts' fine relief in the depth control (0 = plain depth); without it ribs and pads are a few grey
+    levels and Cosmos draws flat parts."""
     seg_weight: float = 0.5
     blur_weight: float = 0.0
     """Blur control, computed by Cosmos from the render: keeps its layout and shading."""
@@ -116,6 +130,8 @@ class GuiSettings:
     """How hard Cosmos follows the prompt."""
     control_guidance: float = 1.5
     """How hard Cosmos follows the controls; above about 3 the parts look flat."""
+    pick_images: str = "rgb"
+    """Images of the pick COCO export: ``rgb`` (Isaac Sim), ``rgb_cosmos`` or ``rgb+rgb_cosmos``."""
     first_frame: bool = False
     """Keep the render as the first frame of each clip and generate the rest from it: keeps the part details, but
     the look stays close to the render."""
@@ -232,7 +248,12 @@ def pipeline_keys(s: GuiSettings, root: Path = ROOT) -> dict[str, str]:
         "dataset.resolution": f"[{width}, 720]",
         "randomization.clutter.enabled": str(s.clutter).lower(),
         "scene.parts_per_clip": f"[{s.parts_min}, {s.parts_max}]",
+        "scene.max_instances_per_class": str(s.max_copies),
+        "scene.drop.enabled": str(s.drop).lower(),
+        "randomization.part_material.style": s.part_material,
     }
+    if s.drop:
+        keys["scene.drop.wall_height"] = f"{s.drop_wall_height:g}"
     if s.clutter:
         keys["randomization.clutter.count"] = f"[{s.clutter_min}, {s.clutter_max}]"
     if s.use_scene:
@@ -294,6 +315,8 @@ def validate(s: GuiSettings, stages: tuple[str, ...] = STAGES, for_preview: bool
             errors.append(f"CAD folder not found: {s.cad_dir}")
         elif not s.cad_dir and not scene_parts:
             errors.append("Choose the folder with the CAD/STL files (or parts in the USD scene).")
+        if s.drop and not s.cad_dir:
+            errors.append("Drop into a pile drops the CAD parts: choose the CAD/STL folder.")
         if s.use_scene:
             if not s.scene_usd or not Path(s.scene_usd).is_file():
                 errors.append("Choose the USD scene file.")
@@ -325,7 +348,8 @@ def validate(s: GuiSettings, stages: tuple[str, ...] = STAGES, for_preview: bool
 def common_overrides(s: GuiSettings) -> list[str]:
     """``--set`` overrides for the Pipeline tab values that run_pipeline.sh has no option for."""
     keys = pipeline_keys(s)
-    names = ["scene.parts_per_clip", "randomization.clutter.count", "camera.azimuth_sweep", "camera.elevation_sweep",
+    names = ["scene.parts_per_clip", "scene.max_instances_per_class", "scene.drop.enabled", "scene.drop.wall_height",
+             "randomization.part_material.style", "randomization.clutter.count", "camera.azimuth_sweep", "camera.elevation_sweep",
              "camera.distance_sweep"]  # fmt: skip
     return [f"{k}={keys[k]}" for k in names if k in keys]
 
@@ -408,6 +432,7 @@ def pipeline_command(
     cmd += ["--cosmos-model", s.cosmos_model]
     cmd += ["--cosmos-edge", f"{s.edge_weight:g}", "--cosmos-depth", f"{s.depth_weight:g}"]
     cmd += ["--cosmos-seg", f"{s.seg_weight:g}", "--cosmos-blur", f"{s.blur_weight:g}"]
+    cmd += ["--depth-detail", f"{s.depth_detail:g}"]
     cmd += ["--blur-strength", s.blur_strength, "--edge-source", s.edge_source]
     cmd += ["--guidance", f"{s.guidance:g}", "--control-guidance", f"{s.control_guidance:g}"]
     if s.first_frame:
@@ -502,6 +527,12 @@ def demo_preview(s: GuiSettings) -> tuple[np.ndarray, str]:
         img = draw(img, {"camera": {}, "objects": objs})
         extra = f"segmentation ids {ids}"
     return img, f"{name} / {cam}, frame 0 ({n_demos} demos, {n_frames} frames in this one; {extra})"
+
+
+def pick_export_command(s: GuiSettings, root: Path = ROOT, python: str | None = None) -> list[str]:
+    """Command that exports the dataset as COCO with <class>_top / <class>_covered (scripts/export_pick_coco.py)."""
+    return [python or isaaclab_python(), str(root / "scripts" / "export_pick_coco.py"), str(dataset_path(s, root)),
+            "--image_dir", *s.pick_images.split("+")]  # fmt: skip
 
 
 def single_control(s: GuiSettings) -> str | None:

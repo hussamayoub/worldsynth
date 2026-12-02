@@ -22,6 +22,7 @@
 #                      the highest weight; needs the cosmos-framework checkout on the Spark, see scripts/cosmos/)
 #   --cosmos-edge W    edge control weight (default 1.0, 0 = off); the weights are relative to each other
 #   --cosmos-depth W   depth control weight (default 0.5, 0 = off)
+#   --depth-detail G   amplify the parts' fine relief in the depth control (default 0 = plain depth, ~6 = strong)
 #   --cosmos-seg W     segmentation control weight (default 0.5, 0 = off)
 #   --cosmos-blur W    blur control weight, Cosmos blurs the render (default 0 = off)
 #   --blur-strength S  very_low|low|medium|high|very_high (default medium; lower keeps more detail)
@@ -87,7 +88,7 @@ DEMOS="" DEMO_CAMERAS=scene_cam,wrist_cam MAX_DEMOS="" SEG_NAMES="" DEMOS_OUT=""
 CONVERT_SCRIPT="" CONVERT_PY="" CONVERT_OUT="" CONVERT_ARGS="" COSMOS_ONLY=false CONVERT_OVERWRITE=""
 STAGES="" SCENE_ARGS=() SCENE_PARTS="" CONFIG=$ROOT/configs/default.yaml DATASET="" BATCH=""
 W_EDGE=1.0 W_DEPTH=0.5 W_SEG=0.5 W_BLUR=0 BLUR_STRENGTH=medium EDGE_SOURCE=render GUIDANCE=3.0 CONTROL_GUIDANCE=1.5
-FIRST_FRAME="" COSMOS_MODEL=Cosmos3-Nano
+FIRST_FRAME="" COSMOS_MODEL=Cosmos3-Nano DEPTH_DETAIL=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --cad) CAD=$(realpath "$2"); shift 2 ;;
@@ -105,6 +106,7 @@ while [[ $# -gt 0 ]]; do
     --cosmos-model) COSMOS_MODEL=$2; shift 2 ;;
     --cosmos-edge) W_EDGE=$2; shift 2 ;;
     --cosmos-depth) W_DEPTH=$2; shift 2 ;;
+    --depth-detail) DEPTH_DETAIL=$2; shift 2 ;;
     --cosmos-seg) W_SEG=$2; shift 2 ;;
     --cosmos-blur) W_BLUR=$2; shift 2 ;;
     --blur-strength) BLUR_STRENGTH=$2; shift 2 ;;
@@ -202,13 +204,13 @@ if want prepare; then
   [[ -f $DATASET/dataset.json ]] || { echo "no dataset in $DATASET (run the generate step first)"; exit 1; }
   step "prepare: Cosmos batch ($RES, $STEPS steps, $LOOKS look(s) per clip) in $BATCH"
   echo "model: $COSMOS_MODEL"
-  echo "controls: edge $W_EDGE ($EDGE_SOURCE), depth $W_DEPTH, seg $W_SEG, blur $W_BLUR ($BLUR_STRENGTH); guidance $GUIDANCE, control guidance $CONTROL_GUIDANCE${FIRST_FRAME:+, first frame = render}"
+  echo "controls: edge $W_EDGE ($EDGE_SOURCE), depth $W_DEPTH (detail $DEPTH_DETAIL), seg $W_SEG, blur $W_BLUR ($BLUR_STRENGTH); guidance $GUIDANCE, control guidance $CONTROL_GUIDANCE${FIRST_FRAME:+, first frame = render}"
   "$PY" "$ROOT/scripts/cosmos_prepare.py" "$DATASET" --out "$BATCH" --remote_dir "$REMOTE_BATCH" \
     --resolution "$RES" --num_steps "$STEPS" --variants_per_clip "$LOOKS" --negative_prompt "$NEGATIVE" \
     --job_prefix "$JOB_PREFIX" ${PROMPTS[@]+--prompts "${PROMPTS[@]}"} \
     --edge "$W_EDGE" --depth "$W_DEPTH" --seg "$W_SEG" --blur "$W_BLUR" --blur_strength "$BLUR_STRENGTH" \
     --edge_source "$EDGE_SOURCE" --guidance "$GUIDANCE" --control_guidance "$CONTROL_GUIDANCE" $FIRST_FRAME \
-    --model "$COSMOS_MODEL"
+    --model "$COSMOS_MODEL" --depth_detail "$DEPTH_DETAIL"
   echo "Cosmos input videos: $BATCH/inputs/<clip>/{vision,depth,seg,edge}.mp4 (edge if rendered)"
 fi
 
@@ -218,7 +220,21 @@ if want send; then
   step "send: upload to $SPARK:$REMOTE_BATCH"
   "${SSH[@]}" "mkdir -p $REMOTE_BASE && test -x ~/cosmos-work/run_transfer.sh" \
     || { echo "~/cosmos-work/run_transfer.sh missing on the Spark (copy scripts/cosmos/run_transfer.sh there)"; exit 1; }
-  rsync -a --exclude results -e "$RSYNC_SSH" "$BATCH/" "$SPARK:$REMOTE_BATCH/"
+  # mirror the batch (specs of an earlier batch with this run name would run again); a job whose spec, prompt or input
+  # videos are new or changed (e.g. other settings for the same clip) loses its old output so it runs again instead of
+  # being skipped
+  UPLOADED=$(rsync -a --checksum --delete --exclude results --out-format='%n' -e "$RSYNC_SSH" "$BATCH/" "$SPARK:$REMOTE_BATCH/")
+  CHANGED=$(printf '%s\n' "$UPLOADED" | "$PY" -c "
+import json, sys
+changed = [l.strip() for l in sys.stdin if l.strip()]
+clips = {c.split('/')[1] for c in changed if c.startswith('inputs/') and c.count('/') >= 2}
+for j in json.load(open('$BATCH/manifest.json'))['jobs']:
+    if j['clip'] in clips or f\"specs/{j['name']}.json\" in changed or f\"prompts/{j['name']}.json\" in changed:
+        print(j['name'])")
+  if [[ -n $CHANGED ]]; then
+    echo "new or changed jobs: $(echo "$CHANGED" | wc -l)"
+    "${SSH[@]}" "cd $REMOTE_OUTPUTS 2>/dev/null && rm -rf $(echo "$CHANGED" | tr '\n' ' ')" || true
+  fi
   if "${SSH[@]}" "pgrep -f '$REMOTE_BATCH/[r]un_batch.sh' > /dev/null"; then
     echo "this batch is already running on the Spark"
   else
@@ -235,14 +251,16 @@ fi
 if want fetch; then
   [[ -f $BATCH/manifest.json ]] || { echo "no Cosmos batch in $BATCH (run the prepare and send steps first)"; exit 1; }
   step "fetch: waiting for Cosmos on the Spark (log: $REMOTE_BATCH.log)"
-  TOTAL=$("$PY" -c "import json; print(len(json.load(open('$BATCH/manifest.json'))['jobs']))")
+  # only this batch's jobs: outputs of earlier batches with the same run name stay out of the count and the copy
+  JOBS=$("$PY" -c "import json; print(' '.join(j['name'] for j in json.load(open('$BATCH/manifest.json'))['jobs']))")
+  TOTAL=$(echo $JOBS | wc -w)
   LAST=""
   while ! "${SSH[@]}" "test -f $REMOTE_BATCH/DONE"; do
     if ! "${SSH[@]}" "pgrep -f '$REMOTE_BATCH/[r]un_batch.sh' > /dev/null"; then
       echo "Cosmos is not running for this batch and has not finished; run the send step (log: $SPARK:$REMOTE_BATCH.log)"
       exit 1
     fi
-    DONE=$("${SSH[@]}" "ls -d $REMOTE_OUTPUTS/${JOB_PREFIX}__*/vision.{mp4,jpg} 2>/dev/null | wc -l")
+    DONE=$("${SSH[@]}" "cd $REMOTE_OUTPUTS 2>/dev/null && for j in $JOBS; do ls \$j/vision.mp4 \$j/vision.jpg 2>/dev/null | head -1; done | wc -l")
     NOW=$("${SSH[@]}" "tail -qn1 $REMOTE_BATCH.log; ls -t ~/cosmos-work/run_${JOB_PREFIX}__*.log 2>/dev/null | grep -v _mem.log | head -1 \
       | xargs -r grep -ho '[0-9]*/[0-9]* \[[^]]*\]' | tail -1" | tr '\n' ' ' || true)
     MSG="jobs done $DONE/$TOTAL, current: ${NOW:-starting}"
@@ -250,10 +268,12 @@ if want fetch; then
     LAST=$MSG
     sleep 30
   done
-  "${SSH[@]}" "grep -h '^exit' ~/cosmos-work/run_${JOB_PREFIX}__*.log | sort | uniq -c" || true
+  "${SSH[@]}" "for j in $JOBS; do grep -h '^exit' ~/cosmos-work/run_\$j.log 2>/dev/null | tail -1; done | sed 's/ after.*//' | sort | uniq -c" || true
   step "fetch: copy back to $BATCH/results and import"
   mkdir -p "$BATCH/results"
-  rsync -a -e "$RSYNC_SSH" --include "${JOB_PREFIX}__*/***" --exclude '*' "$SPARK:$REMOTE_OUTPUTS/" "$BATCH/results/"
+  INCLUDES=(); for j in $JOBS; do INCLUDES+=(--include "$j/***"); done
+  # --delete-excluded also clears results of earlier batches from the local results folder
+  rsync -a --delete-excluded -e "$RSYNC_SSH" "${INCLUDES[@]}" --exclude '*' "$SPARK:$REMOTE_OUTPUTS/" "$BATCH/results/"
   "$PY" "$ROOT/scripts/cosmos_import.py" "$DATASET" --batch "$BATCH" --results "$BATCH/results"
   for image_dir in $(ls -d "$DATASET"/clips/*/rgb_cosmos* 2>/dev/null | xargs -rn1 basename | sort -u); do
     "$PY" "$ROOT/scripts/visualize.py" "$DATASET" --image_dir "$image_dir" --all_clips --side_by_side

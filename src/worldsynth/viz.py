@@ -41,3 +41,29 @@ def draw(img: np.ndarray, label: dict) -> np.ndarray:
         text = f"{obj['class']} v={obj['visible_fraction']:.2f}" if "visible_fraction" in obj else obj["class"]
         cv2.putText(out, text, (x0, max(10, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, c, 1, cv2.LINE_AA)
     return cv2.addWeighted(overlay, 0.35, out, 0.65, 0)
+
+
+def draw_stacking(img: np.ndarray, label: dict) -> np.ndarray:
+    """Pick view of the stacking labels: parts nothing lies on in green ("TOP"), covered parts orange to red by their
+    layer ("L1", "L2", ...) with the outline of their whole silhouette, hidden parts included."""
+    out = img.copy()
+    overlay = img.copy()
+    objs = [o for o in label["objects"] if "is_top" in o]
+    for obj in sorted(objs, key=lambda o: o["is_top"]):  # top parts drawn last
+        layer = obj["layer"]
+        c = (60, 220, 60) if obj["is_top"] else (0, max(40, 160 - 50 * (layer - 1)), 255)  # BGR
+        mask = L.rle_decode(obj["mask_rle"])
+        overlay[mask] = c
+        if not obj["is_top"] and "mask_amodal_rle" in obj:
+            amodal = L.rle_decode(obj["mask_amodal_rle"]).astype(np.uint8)
+            contours, _ = cv2.findContours(amodal, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(out, contours, -1, c, 1, cv2.LINE_AA)
+    for obj in objs:
+        ys, xs = np.nonzero(L.rle_decode(obj["mask_rle"]))
+        if xs.size == 0:
+            continue
+        text = "TOP" if obj["is_top"] else f"L{obj['layer']}"
+        org = (int(np.median(xs)) - 12, int(np.median(ys)) + 5)
+        cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    return cv2.addWeighted(overlay, 0.45, out, 0.55, 0)

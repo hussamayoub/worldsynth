@@ -57,20 +57,28 @@ def simplify_for_silhouette(vertices: np.ndarray, faces: np.ndarray, cells: int 
 
 
 def rasterize_mesh(
-    k: np.ndarray, t_cam_obj: np.ndarray, vertices: np.ndarray, faces: np.ndarray, width: int, height: int
-) -> tuple[int, int, list[int] | None]:
+    k: np.ndarray,
+    t_cam_obj: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    width: int,
+    height: int,
+    return_mask: bool = False,
+):
     """Amodal silhouette of a mesh, ignoring all other objects.
 
     The part of the silhouette outside the image is counted too (up to one image size beyond each border).
 
     Returns:
         Silhouette area [px] in total, the part of it inside the image, and its box ``[x0, y0, x1, y1]`` clipped to
-        the image (``None`` if it does not overlap the image).
+        the image (``None`` if it does not overlap the image). With ``return_mask`` also the silhouette inside the
+        image as a boolean [height, width] mask.
     """
+    empty = np.zeros((height, width), dtype=bool)
     pts = L.transform_points(t_cam_obj, vertices)
     tri = faces[np.all(pts[faces][:, :, 2] > 1e-3, axis=1)]  # drop triangles that reach behind the camera
     if tri.size == 0:
-        return 0, 0, None
+        return (0, 0, None, empty) if return_mask else (0, 0, None)
     uv_all = L.project(k, pts)
     uv = uv_all[np.unique(tri)]
     # canvas = projected bounds, limited to one image size around the image
@@ -79,7 +87,7 @@ def rasterize_mesh(
     x1 = int(np.clip(np.ceil(uv[:, 0].max()) + 1, -width, 2 * width))
     y1 = int(np.clip(np.ceil(uv[:, 1].max()) + 1, -height, 2 * height))
     if x1 <= x0 or y1 <= y0:
-        return 0, 0, None
+        return (0, 0, None, empty) if return_mask else (0, 0, None)
     canvas = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
     poly = np.round((uv_all[tri] - np.array([x0, y0])) * 4).astype(np.int64)  # 2 bits of sub-pixel precision
     poly = np.clip(poly, -(2**28), 2**28).astype(np.int32)
@@ -88,12 +96,15 @@ def rasterize_mesh(
     total = int(canvas.sum())
     ix0, iy0, ix1, iy1 = max(x0, 0), max(y0, 0), min(x1, width), min(y1, height)
     if ix1 <= ix0 or iy1 <= iy0:
-        return total, 0, None
+        return (total, 0, None, empty) if return_mask else (total, 0, None)
     inside = canvas[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0]
     box = L.bbox_from_mask(inside)
     if box is not None:
         box = [box[0] + ix0, box[1] + iy0, box[2] + ix0, box[3] + iy0]
-    return total, int(inside.sum()), box
+    if not return_mask:
+        return total, int(inside.sum()), box
+    empty[iy0:iy1, ix0:ix1] = inside > 0
+    return total, int(inside.sum()), box, empty
 
 
 class FrameWriter:
@@ -132,6 +143,7 @@ class FrameWriter:
         background_ids: dict[str, int] | None = None,
         min_visible_fraction: float = 0.05,
         edges: np.ndarray | None = None,
+        stacking: dict | None = None,
     ) -> dict:
         """Write all outputs of one frame and return its label dict.
 
@@ -144,6 +156,8 @@ class FrameWriter:
             background_ids: Segmentation ids of labelled non-part prims; when given, a whole-scene
                 ``segmentation`` map is written as well.
             edges: Geometry edge image [H, W], uint8 with 255 = edge (see :func:`labels.edge_image`).
+            stacking: Settings of :func:`labels.stacking` (``min_px``, ``min_fraction``); when given, each object gets
+                ``occluded_by``, ``covers``, ``occluded_by_scene``, ``layer``, ``is_top`` and ``mask_amodal_rle``.
         """
         h, w = rgb.shape[:2]
         name = f"{frame:06d}"
@@ -182,6 +196,15 @@ class FrameWriter:
                 clip_dir / "normals" / f"{name}.png", cv2.cvtColor(L.encode_normals(n_cam), cv2.COLOR_RGB2BGR)
             )
 
+        silhouettes = {}
+        for o in objects:
+            if (instance == o.instance_id).any():
+                silhouettes[o.instance_id] = rasterize_mesh(
+                    k, t_cam_world @ o.T_world_obj, o.vertices, o.faces, w, h, return_mask=True
+                )
+        stack = (
+            L.stacking(instance, {i: r[3] for i, r in silhouettes.items()}, **stacking) if stacking is not None else {}
+        )
         objs = []
         for o in objects:
             mask = instance == o.instance_id
@@ -189,7 +212,7 @@ class FrameWriter:
             if area == 0:
                 continue
             t_cam_obj = t_cam_world @ o.T_world_obj
-            amodal_total, amodal_inside, amodal_box = rasterize_mesh(k, t_cam_obj, o.vertices, o.faces, w, h)
+            amodal_total, amodal_inside, amodal_box, amodal_mask = silhouettes[o.instance_id]
             visible = min(1.0, area / amodal_total) if amodal_total else 1.0
             corners = L.box_corners(o.bbox_min, o.bbox_max)
             corners_cam = L.transform_points(t_cam_obj, corners)
@@ -223,6 +246,17 @@ class FrameWriter:
                     },
                 }
             )
+        for obj in objs:
+            st = stack.get(obj["instance_id"])
+            if st is not None:
+                obj.update(
+                    occluded_by={str(j): n for j, n in st["occluded_by"].items()},
+                    covers={str(j): n for j, n in st["covers"].items()},
+                    occluded_by_scene=st["occluded_by_scene"],
+                    layer=st["layer"],
+                    is_top=st["is_top"],
+                    mask_amodal_rle=L.rle_encode(silhouettes[obj["instance_id"]][3]),
+                )
         label = {
             "frame": frame,
             "width": w,

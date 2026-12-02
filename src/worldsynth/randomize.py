@@ -388,6 +388,16 @@ def color_temperature_offset(rng: np.random.Generator, color, amount: float = 0.
 
 def sample_part_material(rng: np.random.Generator, cfg: PartMaterialCfg) -> dict | None:
     """UsdPreviewSurface inputs for a part, or ``None`` to keep the CAD material."""
+    if cfg.style == "forged_steel":
+        grey = uniform(rng, (0.16, 0.26))  # dark, scaled steel; slightly warm or cool per part
+        return {
+            "kind": "forged_steel",
+            "diffuseColor": np.clip(grey + rng.uniform(-0.012, 0.012, size=3), 0.0, 1.0).tolist(),
+            "metallic": uniform(rng, (0.55, 0.75)),
+            "roughness": uniform(rng, (0.6, 0.85)),
+        }
+    if cfg.style != "random":
+        raise ValueError(f"randomization.part_material.style must be random or forged_steel, not {cfg.style!r}")
     if rng.random() >= cfg.randomize_prob:
         return None
     if rng.random() < cfg.metal_prob:

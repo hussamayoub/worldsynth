@@ -77,6 +77,7 @@ def test_frame_writer_outputs(tmp_path):
         K,
         background_ids={"/World/Workcell/Table": 1001},
         edges=edges,
+        stacking={"min_px": 50, "min_fraction": 0.01},
     )
     writer.close()
     (o,) = label["objects"]
@@ -94,3 +95,7 @@ def test_frame_writer_outputs(tmp_path):
     assert cv2.imread(str(tmp_path / "depth" / "000000.png"), cv2.IMREAD_UNCHANGED)[0, 0] == 1000
     np.testing.assert_array_equal(cv2.imread(str(tmp_path / "edges" / "000000.png"), cv2.IMREAD_UNCHANGED), edges)
     assert label["files"]["edges"] == "edges/000000.png"
+    # stacking labels: the lone part is on top, and its amodal mask is the rasterized box silhouette
+    assert o["is_top"] and o["layer"] == 0 and o["occluded_by"] == {} and o["covers"] == {}
+    amodal = L.rle_decode(o["mask_amodal_rle"])
+    assert L.bbox_from_mask(amodal) == box
